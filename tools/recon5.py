@@ -14,18 +14,18 @@ def call(url, body):
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers), e.read().decode()[:300]
 
-for path in ('/api/eth-rpc', '/json-rpc', '/api/v2/eth-rpc'):
-    url = f'https://api.blockscout.com/4663{path}?apikey={KEY}'
-    st, h, b = call(url, {'jsonrpc': '2.0', 'id': 1, 'method': 'eth_blockNumber', 'params': []})
-    print(path, 'blockNumber', st, {k: v for k, v in h.items() if 'credit' in k.lower()}, b[:120])
-    if st == 200 and 'result' in b:
-        head = int(json.loads(b)['result'], 16)
-        for n in (3, 60, 210):
-            st, h, b = call(url, {'jsonrpc': '2.0', 'id': 2, 'method': 'eth_getLogs', 'params': [{'fromBlock': hex(head - 600), 'toBlock': hex(head), 'topics': [T, None, ['0x' + '0' * 24 + w[2:] for w in ws[:n]]]}]})
-            try:
-                j = json.loads(b) if len(b) < 600 else None
-            except Exception:
-                j = None
-            print(f'  getLogs or{n} 600 blocks:', st, {k: v for k, v in h.items() if 'credit' in k.lower()}, b[:160].replace(KEY, '***'))
-        st, h, b = call(url, [{'jsonrpc': '2.0', 'id': 0, 'method': 'eth_blockNumber', 'params': []}, {'jsonrpc': '2.0', 'id': 1, 'method': 'eth_blockNumber', 'params': []}])
-        print('  batch:', st, b[:100])
+url = f'https://api.blockscout.com/4663/json-rpc?apikey={KEY}'
+st, h, b = call(url, {'jsonrpc': '2.0', 'id': 1, 'method': 'eth_blockNumber', 'params': []})
+head = int(json.loads(b)['result'], 16)
+w = '0x' + '0' * 24 + 'e5e702641ea86f4ae6cc3cdaed2b886f976be044'
+for label, tp, span in (('single', w, 6000), ('array1', [w], 6000), ('array3', [w, '0x' + '0' * 64, '0x' + '1' * 64], 6000), ('nofilter', None, 50)):
+    st, h, b = call(url, {'jsonrpc': '2.0', 'id': 2, 'method': 'eth_getLogs', 'params': [{'fromBlock': hex(head - span), 'toBlock': hex(head), 'topics': [T, None, tp] if tp else [T]}]})
+    try:
+        n = len(json.loads(b)['result'])
+    except Exception:
+        n = b[:200]
+    print(label, span, st, h.get('x-credits-remaining') or h.get('X-Credits-Remaining'), 'logs', n)
+# same through the public rpc for comparison
+import time
+req = urllib.request.Request('https://rpc.mainnet.chain.robinhood.com', data=json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'eth_getLogs', 'params': [{'fromBlock': hex(head - 6000), 'toBlock': hex(head), 'topics': [T, None, [w]]}]}).encode(), headers={'Content-Type': 'application/json', 'User-Agent': 'x'})
+print('public rpc array1 6000:', len(json.loads(urllib.request.urlopen(req, timeout=60).read())['result']))
