@@ -11,7 +11,7 @@ import os
 import time
 from collections import defaultdict
 
-from swc import rh
+from swc import hl, rh
 from swc.net import D1, Blockscout, CoinGecko, NetError, redact
 from swc.score import Path, entries_from_trades, midcappers, score_wallets
 
@@ -105,6 +105,26 @@ def funders(bs: Blockscout, wallets: list[str]) -> dict:
                     break
         out[w] = f
     return out
+
+
+FOOMS_NFT = '0xe9212e3ad53fe79c9fde2211e7980492edd75901'
+
+
+def fooms_minters(col: rh.Collector, db_path: str) -> list[str]:
+    """The 1111 Fooms minters (24.09.2026, 'smart table from X'), straight from the mint Transfers. Cached."""
+    p = os.path.join(os.path.dirname(db_path), 'fooms.json')
+    try:
+        return json.load(open(p))
+    except Exception:
+        pass
+    try:
+        lg = col.rpc.logs(71_565_000, 71_985_000, address=FOOMS_NFT, topics=[rh.T_TRANSFER, '0x' + '0' * 64])
+    except NetError as e:
+        say('fooms minters not read:', e)
+        return []
+    ws = list(dict.fromkeys('0x' + l['topics'][2][-40:] for l in lg))
+    json.dump(ws, open(p, 'w'))
+    return ws
 
 
 def sql_val(v):
@@ -220,7 +240,40 @@ def main():
         out.append({'wallet': w, 'chain': 'robinhood', 'tier': 'midcap', 'qualified': bool(m['qualified'] and not fl),
                     'score': m['hits'] * 10 + m['held'], 'n': m['hits'], 'wins': m['held'], 'last_ts': int(m['last_ts']),
                     'cluster': cluster.get(w, w), 'flags': ','.join(fl), 'hits': json.dumps(lst), 'updated': ts_now})
-    meta = {'robinhood': {'ts': ts_now, 'days': a.days, 'tokens': len(toks), 'entries': len(entries), **base,
+    # 7. hyperliquid spot: the same people (same 0x) checked on their own HL spot buys
+    fooms = fooms_minters(col, a.db)
+    seeds = []
+    if not a.no_publish:
+        try:
+            seeds = [x['address'] for x in D1().q("SELECT address FROM sw_seeds WHERE address LIKE '0x%'")]
+        except Exception as e:
+            say('seeds not read:', e)
+    cands = list(dict.fromkeys([r['wallet'] for r in rows[:300]] + [m['wallet'] for m in mids[:60]] + seeds + fooms))
+    hl_cache_p = os.path.join(os.path.dirname(a.db), 'hl.json')
+    try:
+        hl_cache = json.load(open(hl_cache_p))
+    except Exception:
+        hl_cache = {}
+    left = budget - (time.time() - T0) - 3 * 60
+    cap = max(0, int(left / 1.2) - 40)   # new userFills checks that fit in the budget (cached ones are free)
+    todo = [w for w in cands if w in hl_cache] + [w for w in cands if w not in hl_cache][:cap]
+    hl_rows, hl_base, hl_stats = hl.score_hl(todo, hl_cache, now, days=a.days)
+    json.dump(hl_cache, open(hl_cache_p, 'w'))
+    say(f'hyperliquid: candidates {len(cands)} (fooms {len(fooms)}, seeds {len(seeds)}), checked now {hl_stats.get("checked")}, '
+        f'with spot buys {hl_stats.get("with_spot")}, scored {len(hl_rows)}, qualified {sum(r["qualified"] for r in hl_rows)}, base {round(hl_base.get("base", 0), 3)}')
+    src_tag = {w: 'fooms' for w in fooms}
+    src_tag.update({w: 'seed' for w in seeds})
+    for o in out:
+        if o['wallet'] in src_tag:
+            ex = json.loads(o.get('extra') or '{}')
+            ex['src'] = src_tag[o['wallet']]
+            o['extra'] = json.dumps(ex)
+    for r in hl_rows[:100]:
+        out.append({'wallet': r['wallet'], 'chain': 'hyperliquid', 'tier': 'trencher', 'qualified': r['qualified'], 'score': r['score'],
+                    'n': r['n'], 'wins': r['wins'], 'runners': r['runners'], 'rate': r['rate'], 'wilson': r['wilson'], 'edge': r['edge'],
+                    'med_mc': r['med_mc'], 'med_usd': r['med_usd'], 'last_ts': int(r['last_ts']), 'cluster': cluster.get(r['wallet'], r['wallet']),
+                    'flags': '', 'hits': json.dumps(r['hits']), 'extra': json.dumps({'src': src_tag.get(r['wallet'], 'robinhood-list')}), 'updated': ts_now})
+    meta = {'hyperliquid': {'ts': ts_now, **hl_base, **hl_stats}, 'robinhood': {'ts': ts_now, 'days': a.days, 'tokens': len(toks), 'entries': len(entries), **base,
                           'qualified': sum(1 for o in out if o['qualified'] and o['tier'] == 'trencher'),
                           'midcap_qualified': sum(1 for o in out if o['qualified'] and o['tier'] == 'midcap'),
                           'stats': col.stats}}
