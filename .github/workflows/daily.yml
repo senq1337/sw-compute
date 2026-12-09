@@ -1,0 +1,67 @@
+name: daily
+# Smart-wallet scoring: collect -> score -> publish to alpha-mirror's D1. Read-only on chain.
+# The log shows counts only; the ranked list goes to D1, never into this public repo or its logs.
+on:
+  schedule:
+    - cron: "17 1 * * *"     # 04:17 msk
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "window, days"
+        default: "45"
+      budget_min:
+        description: "time budget, minutes (the first backfill may need a few runs; it resumes)"
+        default: "50"
+      publish:
+        description: "publish to d1 (1/0)"
+        default: "1"
+permissions:
+  contents: write
+concurrency:
+  group: daily
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -q numpy
+      - name: offline test
+        run: python3 tests/test_pipeline.py
+      - name: restore cache
+        uses: actions/cache/restore@v4
+        with:
+          path: cache
+          key: swc-${{ github.run_id }}
+          restore-keys: swc-
+      - name: run
+        env:
+          CF_D1_TOKEN: ${{ secrets.CF_D1_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          BLOCKSCOUT_API_KEY: ${{ secrets.BLOCKSCOUT_API_KEY }}
+          COINGECKO_KEY: ${{ secrets.COINGECKO_KEY }}
+          DAYS: ${{ github.event.inputs.days || '45' }}
+          BUDGET: ${{ github.event.inputs.budget_min || '50' }}
+          PUB: ${{ github.event.inputs.publish || '1' }}
+        run: |
+          ARGS="--days $DAYS --budget-min $BUDGET"
+          [ "$PUB" = "1" ] || ARGS="$ARGS --no-publish"
+          python3 -u -m swc.main $ARGS
+      - name: save cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: cache
+          key: swc-${{ github.run_id }}
+      # GitHub turns off schedules in public repos after 60 days without commits
+      - name: keepalive
+        if: github.event_name == 'schedule'
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 50 * 86400 )) ]; then
+            git -c user.name=senq1337 -c user.email=senq1337@users.noreply.github.com commit --allow-empty -qm "keepalive"
+            git push -q
+          fi
