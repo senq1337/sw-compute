@@ -80,6 +80,10 @@ class Collector:
     def __init__(self, db_path: str, log=print):
         self.db = sqlite3.connect(db_path)
         self.db.executescript(SCHEMA)
+        if 'decimals' not in {r[1] for r in self.db.execute('PRAGMA table_info(tokens)')}:
+            with self.db:
+                self.db.execute('ALTER TABLE tokens ADD COLUMN decimals INTEGER')
+                self.db.execute('UPDATE tokens SET peak_mc=NULL')
         self.rpc = RPC(RPC_URL, gap=0.25, name='rh')
         self.log = log
         self.stats = {}
@@ -265,7 +269,9 @@ class Collector:
             if closed:
                 self._update_peak(token)
                 peak = self.db.execute('SELECT peak_mc FROM tokens WHERE token=?', (token,)).fetchone()[0] or 0
-                if horizon == HORIZON_S and peak >= 1_000_000:
+                if not peak:
+                    self.bump('v4_unvalued')
+                elif horizon == HORIZON_S and peak >= 1_000_000:
                     self.db.execute('UPDATE tokens SET v4_done=1 WHERE token=?', (token,))  # extend to 7 days next time
                 else:
                     self.db.execute('UPDATE tokens SET v4_done=2 WHERE token=?', (token,))
@@ -285,7 +291,7 @@ class Collector:
         tok_is0 = c0 == token
         q = c1 if tok_is0 else c0
         qd = QUOTES.get(q)
-        if qd is None:
+        if qd is None or token not in (c0, c1) or q != quote:
             return
         swaps, transfers = [], []
         self.rpc.scan(start, end, {'address': PM, 'topics': [T_SWAP, pool]}, 2_000_000, batch=4,
@@ -331,26 +337,67 @@ class Collector:
         self.bump('v4_trades', len(rows))
 
     def _update_peak(self, token):
-        r = self.db.execute('SELECT MAX(px) FROM prices WHERE token=?', (token,)).fetchone()
-        q = self.db.execute('SELECT quote, supply FROM tokens WHERE token=?', (token,)).fetchone()
-        if r and r[0] and q:
-            usd = 1.0 if q[0] == USDG else self.eth_usd
-            self.db.execute('UPDATE tokens SET peak_mc=? WHERE token=?', (r[0] * usd * (q[1] or 1e9), token))
+        row = self.db.execute('SELECT quote, supply, decimals FROM tokens WHERE token=?', (token,)).fetchone()
+        factor = valuation_factor(*row) if row else None
+        if factor:
+            self.db.execute('UPDATE tokens SET peak_mc=(SELECT MAX(px) FROM prices WHERE token=?) * ? WHERE token=?',
+                            (token, factor, token))
 
-    eth_usd = 3000.0  # replaced at runtime by the CoinGecko price (main.py); only WETH/ETH-quoted pools use it
+    def fill_supply(self, tokens, *, deadline=None):
+        """Checkpoint each response. Reduce request size only on explicit batch limits."""
+        if deadline is None:
+            deadline = time.monotonic() + 180
+        old = getattr(self.rpc, 'deadline', None)
+        self.rpc.deadline = deadline
+        i, size, filled = 0, 8, 0
+        try:
+            while i < len(tokens) and time.monotonic() < deadline:
+                part = tokens[i:i + size]
+                calls = [('eth_call', [{'to': t, 'data': sel}, 'latest']) for t in part
+                         for sel in ('0x18160ddd', '0x313ce567', '0x95d89b41')]
+                try:
+                    res = self.rpc.batch(calls)
+                except NetError as err:
+                    if size > 1 and any(x in str(err).lower() for x in ('http 413', 'too many items', 'batch size')):
+                        size //= 2
+                        self.bump('batch_reduced')
+                        continue
+                    raise
+                if len(res) != len(calls):
+                    raise NetError('short supply batch')
+                with self.db:
+                    for j, t in enumerate(part):
+                        sup, dec, sym = res[3*j:3*j+3]
+                        raw, d = uint(sup), uint(dec)
+                        if not raw or d is None or d > 36:
+                            self.bump('supply_missing')
+                            continue
+                        label = decode_string(sym) if isinstance(sym, str) else None
+                        self.db.execute('UPDATE tokens SET supply=?, decimals=?, symbol=COALESCE(?,symbol) WHERE token=?',
+                                        (raw / 10**d, d, label, t))
+                        filled += 1
+                        self.bump('supply_ok')
+                i += len(part)
+                if all(isinstance(v, NetError) for v in res):
+                    raise NetError('all supply calls failed')
+        finally:
+            self.rpc.deadline = old
+        return filled
 
-    def fill_supply(self, tokens: list[str]):
-        """totalSupply + symbol for tokens that matter (batched eth_call)."""
-        for i in range(0, len(tokens), 40):
-            part = tokens[i:i + 40]
-            res = self.rpc.batch([('eth_call', [{'to': t, 'data': '0x18160ddd'}, 'latest']) for t in part] +
-                                 [('eth_call', [{'to': t, 'data': '0x95d89b41'}, 'latest']) for t in part])
-            for j, t in enumerate(part):
-                sup, sym = res[j], res[j + len(part)]
-                s = int(sup, 16) / 1e18 if isinstance(sup, str) and sup not in ('0x', '') else None
-                y = decode_string(sym) if isinstance(sym, str) else None
-                self.db.execute('UPDATE tokens SET supply=COALESCE(?, supply), symbol=COALESCE(?, symbol) WHERE token=?', (s, y, t))
-        self.db.commit()
+
+def uint(value):
+    if isinstance(value, str) and value.startswith('0x') and 2 < len(value) <= 66:
+        if all(c in '0123456789abcdefABCDEF' for c in value[2:]):
+            return int(value, 16)
+    return None
+
+
+def valuation_factor(quote, supply, decimals):
+    # Historical prices use quote per 10**18 raw units. Supply is in display units.
+    # A spot ETH price would leak today's rate into historical entries.
+    if quote == USDG and supply and supply > 0 and decimals is not None and 0 <= decimals <= 36:
+        return supply * 10.0 ** (decimals - 18)
+    return None
 
 
 def decode_string(h: str) -> str | None:

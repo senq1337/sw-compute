@@ -39,6 +39,7 @@ def main():
             px = px * (1.02 if good else 0.985)
             trade('0x' + format(random.getrandbits(40), '040x'), 1, 50, blk + 120 + j * 1000, px)
     c._launches(logs)
+    c.db.execute('UPDATE tokens SET supply=1e9, decimals=18')
     c._curve_trades(trades)
     c.db.commit()
     toks, paths, mult, peak, entries, dep, by_day = build(c, now, 40)
@@ -50,4 +51,9 @@ def main():
     assert wilson_lb(3, 3) < 0.6 < wilson_lb(30, 40) + 0.2
     print('ok')
 
-main()
+if __name__ == '__main__':
+    import unittest
+    main()
+    suite = unittest.defaultTestLoader.discover(os.path.dirname(__file__), pattern="test_[qs]*.py")
+    if not unittest.TextTestRunner().run(suite).wasSuccessful():
+        sys.exit(1)

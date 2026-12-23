@@ -70,9 +70,15 @@ class RPC:
         self.errors = 0
 
     def _post(self, body, tries=8):
+        deadline = getattr(self, 'deadline', None)
+        if deadline is not None:
+            tries = min(tries, 3)
         for i in range(tries):
+            if deadline is not None and time.monotonic() + self.p.gap >= deadline:
+                raise NetError('rpc budget exhausted')
             self.p.wait()
-            st, raw = _open(self.url, body)
+            timeout = 60 if deadline is None else min(12, max(0.1, deadline - time.monotonic()))
+            st, raw = _open(self.url, body, timeout=timeout)
             if st == 200:
                 try:
                     return json.loads(raw)
@@ -80,9 +86,12 @@ class RPC:
                     pass
             if st in (429, 0) or st >= 500:
                 self.errors += 1
-                time.sleep(min(60, 2 ** i + random.random()))
+                wait = min(60, 2 ** i + random.random())
+                if i + 1 == tries or (deadline is not None and time.monotonic() + wait >= deadline):
+                    break
+                time.sleep(wait)
                 continue
-            raise NetError(f'{self.name} http {st}: {raw[:200]!r}')
+            raise NetError(f'{self.name} http {st}')
         raise NetError(f'{self.name}: gave up after {tries} tries')
 
     def call(self, method, params):
@@ -98,8 +107,13 @@ class RPC:
         body = [{'jsonrpc': '2.0', 'id': i, 'method': m, 'params': p} for i, (m, p) in enumerate(calls)]
         j = self._post(body)
         if not isinstance(j, list):
-            raise NetError(f'batch: {str(j)[:200]}')
-        by = {x.get('id'): x for x in j}
+            msg = str(j).lower()
+            if any(k in msg for k in ('too many items', 'batch limit', 'batch size', 'batch too large')):
+                raise NetError('batch size exceeded')
+            raise NetError('unexpected batch response')
+        by = {x.get('id'): x for x in j if isinstance(x, dict)}
+        if len(by) != len(j):
+            raise NetError('invalid batch ids')
         out = []
         for i in range(len(calls)):
             x = by.get(i) or {}
@@ -218,9 +232,12 @@ class D1:
         for i in range(4):
             st, raw = _open(f'https://api.cloudflare.com/client/v4/accounts/{self.acc}/d1/database/{self.db}/query', body, self.h)
             if st == 200:
-                return json.loads(raw)['result'][0].get('results', [])
+                data = json.loads(raw)
+                if not data.get('success') or not data.get('result') or not data['result'][0].get('success'):
+                    raise NetError('d1 statement failed')
+                return data['result'][0].get('results', [])
             if st in (429, 0) or st >= 500:
                 time.sleep(3 * (i + 1))
                 continue
-            raise NetError(f'd1 http {st}: {redact(raw[:300])}')
+            raise NetError(f'd1 http {st}')
         raise NetError('d1: gave up')

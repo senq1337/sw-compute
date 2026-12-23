@@ -9,10 +9,11 @@ import argparse
 import json
 import os
 import time
+import uuid
 from collections import defaultdict
 
 from swc import hl, rh
-from swc.net import D1, Blockscout, CoinGecko, NetError, redact
+from swc.net import D1, Blockscout, NetError, redact
 from swc.score import Path, entries_from_trades, midcappers, score_wallets
 
 T0 = time.time()
@@ -22,26 +23,24 @@ def say(*a):
     print(f'[{time.time() - T0:6.0f}s]', redact(' '.join(str(x) for x in a)), flush=True)
 
 
-def eth_price(cg: CoinGecko) -> float:
-    j = cg.get('/simple/price?ids=ethereum&vs_currencies=usd')
-    try:
-        return float(j['ethereum']['usd'])
-    except Exception:
-        return 3000.0
-
-
 def build(col: rh.Collector, now: float, window_days: int):
     """Paths, mcaps and entries from the cache."""
     db = col.db
-    toks = {t: (q, s or 1e9, b, d, sym) for t, q, s, b, d, sym in
-            db.execute('SELECT token, quote, supply, block, deployer, symbol FROM tokens')}
-    qusd = lambda q: 1.0 if q == rh.USDG else col.eth_usd
-    mult = {t: qusd(q) * s for t, (q, s, b, d, sym) in toks.items()}   # mcap = price(quote) * mult
+    start = col.block_at(now - window_days * 86400)
+    toks, mult = {}, {}
+    for t, q, s, b, d, sym, decimals in db.execute(
+            'SELECT token, quote, supply, block, deployer, symbol, decimals FROM tokens WHERE block>=?', (start,)):
+        toks[t] = (q, s, b, d, sym)
+        factor = rh.valuation_factor(q, s, decimals)
+        if factor:
+            mult[t] = factor
     launch_ts = {t: col.ts_of(b) for t, (q, s, b, d, sym) in toks.items()}
     deployer = {t: d for t, (q, s, b, d, sym) in toks.items()}
     paths = {}
     cur_tok, ts, px = None, [], []
     for token, block, p in db.execute('SELECT token, block, px FROM prices ORDER BY token, block'):
+        if token not in mult or not p or p <= 0 or col.ts_of(block) > now:
+            continue
         if token != cur_tok:
             if cur_tok and ts:
                 paths[cur_tok] = Path(ts, px)
@@ -50,15 +49,17 @@ def build(col: rh.Collector, now: float, window_days: int):
         px.append(p)
     if cur_tok and ts:
         paths[cur_tok] = Path(ts, px)
-    peak_mc = {t: float(p.P.max()) * mult.get(t, 1e9) for t, p in paths.items() if len(p.P)}
+    peak_mc = {t: float(p.S.max()) * mult[t] for t, p in paths.items() if len(p.P)}
 
     def mc_at(token, t):
         p = paths.get(token)
         v = p.at(t) if p else None
-        return v * mult.get(token, 1e9) if v else None
+        return v * mult[token] if v else None
 
-    rows = ((t, w, s, col.ts_of(b), q * qusd(toks.get(t, (rh.USDG,))[0]), b, toks.get(t, (0, 0, 0))[2])
-            for t, w, s, b, q in db.execute('SELECT token, wallet, side, block, quote FROM trades ORDER BY block'))
+    rows = ((t, w, side, col.ts_of(b), usd, b, toks[t][2], usd / qty * mult[t])
+            for t, w, side, b, usd, qty in db.execute(
+                'SELECT token, wallet, side, block, quote, qty FROM trades WHERE block>=? ORDER BY block', (start,))
+            if t in paths and qty and qty > 0 and usd and usd > 0 and col.ts_of(b) <= now)
     entries = entries_from_trades(rows, mc_at, launch_ts)
     by_day = defaultdict(int)
     for t, lt in launch_ts.items():
@@ -72,10 +73,10 @@ def holds_fn(col: rh.Collector, paths, mult):
         p = paths.get(token)
         if not p:
             return False
-        target = 3 * mc / mult.get(token, 1e9)
+        target = 3 * mc / mult[token]
         idx = [i for i in range(len(p.T)) if p.T[i] > ts and p.S[i] >= target]
         if not idx:
-            return True   # never reached 3x inside our window: can't say it dumped
+            return False
         t3 = p.T[idx[0]]
         bal = 0.0
         for side, qty, block in col.db.execute('SELECT side, qty, block FROM trades WHERE token=? AND wallet=? ORDER BY block', (token, wallet)):
@@ -144,13 +145,30 @@ def publish(d1: D1, rows: list[dict], meta: dict):
             PRIMARY KEY (wallet, chain, tier))''')
     d1.q('CREATE TABLE IF NOT EXISTS sw_meta (k TEXT PRIMARY KEY, v TEXT)')
     chains = sorted({r['chain'] for r in rows})
-    for c in chains:
-        d1.q('DELETE FROM sw_wallets WHERE chain=?', [c])
+    if not rows or set(meta) != set(chains):
+        raise ValueError('incomplete snapshot')
+    # Failed chunks leave only staged data. One statement switches every affected tier.
+    generation = uuid.uuid4().hex
+    d1.q('CREATE TABLE IF NOT EXISTS sw_stage AS SELECT *, CAST(NULL AS TEXT) AS generation FROM sw_wallets WHERE 0')
+    d1.q('CREATE UNIQUE INDEX IF NOT EXISTS sw_stage_key ON sw_stage(generation,chain,tier,wallet)')
     cols = ['wallet', 'chain', 'tier', 'qualified', 'score', 'n', 'wins', 'runners', 'rate', 'wilson', 'edge', 'med_mc',
             'med_usd', 'last_ts', 'cluster', 'flags', 'hits', 'extra', 'updated']
-    for i in range(0, len(rows), 40):
-        vals = ','.join('(' + ','.join(sql_val(r.get(c)) for c in cols) + ')' for r in rows[i:i + 40])
-        d1.q(f'INSERT OR REPLACE INTO sw_wallets ({",".join(cols)}) VALUES {vals}')
+    names = ','.join(cols)
+    for i in range(0, len(rows), 12):
+        vals = ','.join('(' + ','.join(sql_val(r.get(c)) for c in cols) + ',' + sql_val(generation) + ')'
+                        for r in rows[i:i+12])
+        d1.q(f'INSERT OR REPLACE INTO sw_stage ({names},generation) VALUES {vals}')
+    n = d1.q('SELECT count(*) AS n FROM sw_stage WHERE generation=?', [generation])
+    if not n or n[0]['n'] != len(rows):
+        raise NetError('incomplete staging')
+    old = ','.join('0' if c == 'qualified' else 'w.' + c for c in cols)
+    d1.q(f"""INSERT OR REPLACE INTO sw_wallets ({names})
+             SELECT {names} FROM sw_stage WHERE generation=?
+             UNION ALL SELECT {old} FROM sw_wallets w WHERE w.qualified=1 AND
+             w.chain IN (SELECT chain FROM sw_stage WHERE generation=?) AND NOT EXISTS
+             (SELECT 1 FROM sw_stage s WHERE s.generation=? AND s.chain=w.chain AND s.tier=w.tier AND s.wallet=w.wallet)""",
+         [generation] * 3)
+    d1.q('DELETE FROM sw_stage WHERE generation=? OR updated<?', [generation, int(time.time()) - 86400])
     for k, v in meta.items():
         d1.q('INSERT OR REPLACE INTO sw_meta VALUES (?, ?)', [k, json.dumps(v)])
 
@@ -165,32 +183,52 @@ def main():
     os.makedirs(os.path.dirname(a.db), exist_ok=True)
     budget = a.budget_min * 60
     col = rh.Collector(a.db, log=say)
-    cg = CoinGecko(budget=40)
-    col.eth_usd = eth_price(cg)
-    head = col.rpc.head()
-    now = time.time()
-    frm = head - int(a.days * 86400 / rh.BLOCK_S)
-    say(f'robinhood head {head}, window {a.days}d from block {frm}, eth ${col.eth_usd:,.0f}')
-
-    # 1. chain-wide streams (resumable)
-    try:
-        col.collect_window(frm, head)
-    except NetError as e:
-        say('collect_window stopped:', e)
-    say('streams:', json.dumps(col.stats))
-    # 2. v4 phase per graduated token, as much as the budget allows (the rest continues next run)
-    left = budget - (time.time() - T0) - 8 * 60
-    if left > 60:
+    # A short no-publish dispatch replays the saved cache with bounded public metadata reads.
+    replay = a.no_publish and a.budget_min <= 5
+    deadline = time.monotonic() + budget
+    complete = True
+    if replay:
+        head = col.cur('curve')
+        if not head or not col.db.execute('SELECT 1 FROM anchors LIMIT 1').fetchone():
+            raise SystemExit('replay requires a populated cache')
+        now = col.ts_of(head)
+        say(f'cache replay at block {head}, window {a.days}d, lag {int(time.time()-now)}s')
+    else:
+        head = col.rpc.head()
+        now = time.time()
+        frm = head - int(a.days * 86400 / rh.BLOCK_S)
+        say(f'robinhood head {head}, window {a.days}d from block {frm}')
+        col.rpc.deadline = deadline
         try:
-            done, total = col.collect_v4(head, left)
-            say(f'v4: {done} of {total} pending tokens')
-        except NetError as e:
-            say('collect_v4 stopped:', e)
-    # 3. supply/symbol for tokens with real trading
-    need = [t for (t,) in col.db.execute('''SELECT t.token FROM tokens t WHERE t.supply IS NULL AND
-              (SELECT COUNT(*) FROM trades x WHERE x.token=t.token) >= 15''')]
-    col.fill_supply(need[:4000])
-    say(f'supply filled for {min(len(need), 4000)} tokens; rpc calls {col.rpc.p.calls}, retries {col.rpc.errors}')
+            col.collect_window(frm, head)
+            left = deadline - time.monotonic() - min(480, budget / 3)
+            if left > 0:
+                done, total = col.collect_v4(head, left)
+                say(f'v4: {done} of {total} pending tokens')
+                complete = done == total
+            else:
+                complete = False
+        except NetError:
+            col.db.rollback()
+            complete = False
+            say('collection interrupted, snapshot withheld')
+        say('streams:', json.dumps(col.stats))
+    start = col.block_at(now - a.days * 86400)
+    active = col.db.execute("""SELECT t.token, t.supply, t.decimals FROM tokens t
+        WHERE t.quote=? AND t.block>=? AND
+        EXISTS (SELECT 1 FROM trades x WHERE x.token=t.token LIMIT 1 OFFSET 14)
+        ORDER BY t.block DESC""", (rh.USDG, start)).fetchall()
+    need = [t for t, s, d in active if not s or d is None]
+    try:
+        col.fill_supply(need[:4000], deadline=deadline)
+    except NetError:
+        complete = False
+        say('metadata request stopped, checkpoints saved')
+    filled = col.stats.get('supply_ok', 0)
+    missing = len(need) - filled
+    say(f'USDG tokens with >=15 trades {len(active)}, newly valued {filled}, missing {missing}, '
+        f'rpc calls {col.rpc.p.calls}, retries {col.rpc.errors}')
+    complete = complete and bool(active) and missing == 0 and abs(time.time() - col.ts_of(head)) < 1800
 
     # 4. score
     toks, paths, mult, peak_mc, entries, deployer, by_day = build(col, now, a.days)
@@ -198,11 +236,21 @@ def main():
         col.db.execute('UPDATE tokens SET peak_mc=? WHERE token=?', (v, t))
     col.db.commit()
     rows, base = score_wallets(entries, paths, deployer, mult, by_day, now, window_days=a.days)
-    mids = midcappers(entries, peak_mc, holds_fn(col, paths, mult))
+    mids = midcappers(entries, peak_mc, holds_fn(col, paths, mult),
+                      peak_after=lambda t, ts: paths[t].peak_after(ts + 30, now) * mult[t])
     say(f'tokens {len(toks)}, with prices {len(paths)}, >=$1M {sum(v >= 1e6 for v in peak_mc.values())}, '
         f'>=$10M {sum(v >= 1e7 for v in peak_mc.values())}; entries {len(entries)}; base {json.dumps({k: round(v, 3) for k, v in base.items()})}')
     q = [r for r in rows if r['qualified']]
+    say(f"wallets >=8 entries {sum(r['n'] >= 8 for r in rows)}, >=3 winning developers "
+        f"{sum(r['n'] >= 8 and r['devs'] >= 3 for r in rows)}, positive Wilson edge "
+        f"{sum(r['n'] >= 8 and r['edge'] > .04 for r in rows)}")
     say(f'wallets scored {len(rows)}, qualified trenchers {len(q)}, midcap candidates {len(mids)}, qualified midcappers {sum(m["qualified"] for m in mids)}')
+
+    # Historical v4 assignments and old curve recipients are research candidates only.
+    # Require explicit release after validation, including the scheduled job.
+    if a.no_publish or not complete or not rows or os.getenv('SW_RELEASE_RANKS') != '1':
+        say('publish skipped, research only, no funder/HL/D1 requests')
+        return
 
     # 5. funders of the ones that matter -> clusters (shared infra funders ignored)
     bs = Blockscout(4663, budget=600)
@@ -223,10 +271,12 @@ def main():
     for r in rows[:300]:
         w = r['wallet']
         fl = list(r['flags'])
+        if not fund.get(w):
+            fl.append('unknown-funder')
         if fund.get(w) in dev_set or w in dev_set:
             fl.append('dev-linked')
         hits = [{**h, 'sym': sym.get(h['token']), 'peak_mc': round(peak_mc.get(h['token'], 0))} for h in r['hits']]
-        out.append({'wallet': w, 'chain': 'robinhood', 'tier': 'trencher', 'qualified': bool(r['qualified'] and 'dev-linked' not in fl),
+        out.append({'wallet': w, 'chain': 'robinhood', 'tier': 'trencher', 'qualified': bool(r['qualified'] and not fl),
                     'score': r['score'], 'n': r['n'], 'wins': r['wins'], 'runners': r['runners'], 'rate': r['rate'],
                     'wilson': r['wilson'], 'edge': r['edge'], 'med_mc': r['med_mc'], 'med_usd': r['med_usd'],
                     'last_ts': int(r['last_ts']), 'cluster': cluster.get(w, w), 'flags': ','.join(fl),
@@ -236,6 +286,8 @@ def main():
     for m in mids[:60]:
         w = m['wallet']
         fl = ['dev-linked'] if (fund.get(w) in dev_set or w in dev_set) else []
+        if not fund.get(w):
+            fl.append('unknown-funder')
         lst = [{**x, 'sym': sym.get(x['token'])} for x in m['list']]
         out.append({'wallet': w, 'chain': 'robinhood', 'tier': 'midcap', 'qualified': bool(m['qualified'] and not fl),
                     'score': m['hits'] * 10 + m['held'], 'n': m['hits'], 'wins': m['held'], 'last_ts': int(m['last_ts']),
@@ -273,10 +325,12 @@ def main():
                     'n': r['n'], 'wins': r['wins'], 'runners': r['runners'], 'rate': r['rate'], 'wilson': r['wilson'], 'edge': r['edge'],
                     'med_mc': r['med_mc'], 'med_usd': r['med_usd'], 'last_ts': int(r['last_ts']), 'cluster': cluster.get(r['wallet'], r['wallet']),
                     'flags': '', 'hits': json.dumps(r['hits']), 'extra': json.dumps({'src': src_tag.get(r['wallet'], 'robinhood-list')}), 'updated': ts_now})
-    meta = {'hyperliquid': {'ts': ts_now, **hl_base, **hl_stats}, 'robinhood': {'ts': ts_now, 'days': a.days, 'tokens': len(toks), 'entries': len(entries), **base,
-                          'qualified': sum(1 for o in out if o['qualified'] and o['tier'] == 'trencher'),
-                          'midcap_qualified': sum(1 for o in out if o['qualified'] and o['tier'] == 'midcap'),
+    meta = {'robinhood': {'ts': ts_now, 'days': a.days, 'tokens': len(toks), 'entries': len(entries), **base,
+                          'qualified': sum(1 for o in out if o['chain'] == 'robinhood' and o['qualified'] and o['tier'] == 'trencher'),
+                          'midcap_qualified': sum(1 for o in out if o['chain'] == 'robinhood' and o['qualified'] and o['tier'] == 'midcap'),
                           'stats': col.stats}}
+    if hl_rows:
+        meta['hyperliquid'] = {'ts': ts_now, **hl_base, **hl_stats}
     if a.no_publish:
         say('publish skipped')
     else:

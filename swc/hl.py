@@ -69,7 +69,7 @@ def score_hl(cands: list[str], cache: dict, now: float, days: int = 45, delay=30
         cs = hl.info({'type': 'candleSnapshot', 'req': {'coin': coin, 'interval': '15m', 'startTime': int(since * 1000), 'endTime': int(now * 1000)}}) or []
         if cs:
             # close at the end of each candle; high/low as held prices are too optimistic on 15m, so the close is used
-            paths[coin] = Path([c['T'] / 1000 for c in cs], [float(c['c']) for c in cs])
+            paths[coin] = Path([c['T'] / 1000 for c in cs], [float(c['c']) for c in cs], max_gap=901)
         tid = names.get(coin, {}).get('tokenId')
         if tid:
             d = hl.info({'type': 'tokenDetails', 'tokenId': tid}) or {}
@@ -85,12 +85,14 @@ def score_hl(cands: list[str], cache: dict, now: float, days: int = 45, delay=30
                 continue
             mc = f['px'] * supply.get(f['coin'], 0)
             usd = f['px'] * f['sz']
-            if usd < (min(ENTRY_MIN_USD, ENTRY_MIN_SHARE * mc) if mc else ENTRY_MIN_USD):
+            if not mc or usd < min(ENTRY_MIN_USD, ENTRY_MIN_SHARE * mc):
                 continue
             first[f['coin']] = {'wallet': w, 'token': f['coin'], 'ts': f['t'], 'usd': usd, 'mc': mc}
         entries += first.values()
     scored = []
     for e in entries:
+        if e['ts'] + delay + horizon > now:
+            continue
         p = paths.get(e['token'])
         o = p.outcome(e['ts'], delay, horizon) if p else None
         if o:
