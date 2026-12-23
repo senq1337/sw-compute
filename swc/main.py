@@ -213,6 +213,15 @@ def main():
             complete = False
             say('collection interrupted, snapshot withheld')
         say('streams:', json.dumps(col.stats))
+    if replay and a.budget_min == 0:
+        from swc.calibrate import report
+        toks, paths, mult, _, entries, deployer, by_day = build(col, now, a.days)
+        result = report(entries, paths, deployer, mult, by_day, now, a.days,
+                        {t: col.ts_of(v[2]) for t, v in toks.items()})
+        say('calibration ' + json.dumps(result, sort_keys=True))
+        say('publish skipped, cache-only calibration')
+        return
+
     start = col.block_at(now - a.days * 86400)
     active = col.db.execute("""SELECT t.token, t.supply, t.decimals FROM tokens t
         WHERE t.quote=? AND t.block>=? AND

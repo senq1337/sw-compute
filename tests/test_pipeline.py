@@ -54,6 +54,6 @@ def main():
 if __name__ == '__main__':
     import unittest
     main()
-    suite = unittest.defaultTestLoader.discover(os.path.dirname(__file__), pattern="test_[qs]*.py")
+    suite = unittest.defaultTestLoader.discover(os.path.dirname(__file__), pattern="test_[cqs]*.py")
     if not unittest.TextTestRunner().run(suite).wasSuccessful():
         sys.exit(1)
